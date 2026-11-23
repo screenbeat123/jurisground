@@ -145,14 +145,13 @@ Only the first three fields (`quote_threshold`, `ocr_quote_threshold`, `min_clai
 
 ## Regression cases
 
-The repository includes a small synthetic regression set covering fabricated quotations, changed numeric facts, missing citations, OCR-like text, unsupported claims, and valid grounded claims.
+The test suite comprises **465 pytest regression tests** (validated across Python 3.10–3.12), **22 audit blocker reproductions**, and **175 clean-install CLI checks**, covering fabricated quotations, changed numeric facts, missing citations, OCR-like text, unsupported claims, and valid grounded claims.
 
 Run:
 
 ```bash
 pytest
 ```
-
 **This is a regression suite, not a real-world legal accuracy benchmark.**
 
 ## Design

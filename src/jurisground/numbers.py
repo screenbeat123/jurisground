@@ -1,32 +1,56 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 
 
-_SPACE = r"[ \t\u00a0\u202f]"
+_PLUS_SIGNS = frozenset({"+", "\u207a", "\u208a", "\ufb29", "\ufe62", "\uff0b"})
+_MINUS_SIGNS = frozenset({"-", "\u207b", "\u208b", "\u2212", "\ufe63", "\uff0d"})
+_SIGN_CHARS = _PLUS_SIGNS | _MINUS_SIGNS
+
+_PLUS_CLASS = "".join(re.escape(ch) for ch in sorted(_PLUS_SIGNS))
+_MINUS_CLASS = "".join(re.escape(ch) for ch in sorted(_MINUS_SIGNS))
+_SIGN_CLASS = _PLUS_CLASS + _MINUS_CLASS
+
+_SPACE = r"[ \t\u00a0\u2007\u2008\u2009\u200a\u202f]"
 _SPACE_RE = re.compile(_SPACE)
+_MINUS_RE = re.compile(rf"[{_MINUS_CLASS}]")
 _NUMBER_RE = re.compile(
-    rf"(?<![\w+\-\u2212])(?P<sign>[+\-\u2212]?)(?P<body>"
+    rf"(?<![\w{_SIGN_CLASS}])(?<!\d[.,])(?P<sign>[{_SIGN_CLASS}]?)(?P<body>"
     rf"(?:\d{{1,3}}(?:{_SPACE}\d{{3}})+(?:[.,]\d+)?"
+    rf"|\d+(?:[.,]\d+)*(?:[{_MINUS_CLASS}]\d+(?:[.,]\d+)*)+"
     rf"|\d{{1,3}}(?:,\d{{3}})+\.\d+"
     rf"|\d{{1,3}}(?:\.\d{{3}})+,\d+"
     rf"|\d{{1,3}}(?:,\d{{3}}){{2,}}"
     rf"|\d{{1,3}}(?:\.\d{{3}}){{2,}}"
+    rf"|\d+(?:\.\d+){{2,}}"
+    rf"|\d+(?:,\d+){{2,}}"
     rf"|\d+(?:[.,]\d+)?"
-    rf"))(?![\w]|[.,]\d)"
+    rf"))(?![\w]|[.,]\d|[{_MINUS_CLASS}]\d)"
 )
 
 
+def _ascii_digits(value: str) -> str:
+    if value.isascii():
+        return value
+    return "".join(str(unicodedata.digit(ch)) if ch.isdecimal() else ch for ch in value)
+
+
 def _with_sign(value: str, negative: bool) -> str:
-    digits = [char for char in value if char.isdigit()]
+    digits = [char for char in value if char.isdecimal()]
     nonzero = any(char != "0" for char in digits)
     return ("-" if negative and nonzero else "") + value
 
 
 def _canonical_number(sign: str, body: str) -> str:
-    negative = sign in {"-", "\u2212"}
+    negative = sign in _MINUS_SIGNS
     had_space_groups = bool(_SPACE_RE.search(body))
-    compact = _SPACE_RE.sub("", body)
+    compact = _ascii_digits(_SPACE_RE.sub("", body))
+
+    if _MINUS_RE.search(compact):
+        # Preserve hyphen-joined sequences such as ISO dates (2026-05-12) or NIPs.
+        return _with_sign(_MINUS_RE.sub("-", compact), negative)
+
     commas = compact.count(",")
     dots = compact.count(".")
 
@@ -45,8 +69,12 @@ def _canonical_number(sign: str, body: str) -> str:
         return _with_sign(integer, negative)
 
     if compact.count(separator) > 1:
-        integer = compact.replace(separator, "").lstrip("0") or "0"
-        return _with_sign(integer, negative)
+        parts = compact.split(separator)
+        if 1 <= len(parts[0]) <= 3 and all(len(part) == 3 for part in parts[1:]):
+            integer = "".join(parts).lstrip("0") or "0"
+            return _with_sign(integer, negative)
+        # Preserve multi-separator non-thousands tokens such as DD.MM.YYYY dates or versions.
+        return _with_sign(compact, negative)
 
     integer_part, fraction = compact.split(separator, 1)
     integer = integer_part.lstrip("0") or "0"

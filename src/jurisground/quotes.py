@@ -3,12 +3,13 @@ from __future__ import annotations
 import re
 import unicodedata
 from bisect import bisect_right
+from collections import Counter
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 
 from .models import Source
 from .normalize import normalize_text, token_text
-from .numbers import _number_spans, number_tokens
+from .numbers import _MINUS_SIGNS, _PLUS_SIGNS, _SIGN_CHARS, _number_spans, number_tokens
 
 
 _MAX_WINDOWS = 900
@@ -45,20 +46,24 @@ class _NumericBoundaries:
         # A cut can also create a number where the full source has an identifier
         # or an unsupported continuation, so it has no parsed numeric span.
         source = self.source
-        body_start = start + (source[start:start + 1] in {"+", "-", "\u2212"})
+        body_start = start + (source[start:start + 1] in _SIGN_CHARS)
         if start > 0 and body_start < len(source) and source[body_start].isdecimal():
             previous = source[start - 1]
-            if previous.isalnum() or previous in {"_", "+", "-", "\u2212"}:
+            if previous.isalnum() or previous == "_" or previous in _SIGN_CHARS:
+                return False
+            if start > 1 and previous in {".", ","} and source[start - 2].isdecimal():
                 return False
         if 0 < end < len(source):
             if source[end - 1].isdecimal():
                 if source[end].isalnum() or source[end] == "_":
                     return False
-                if source[end] in {".", ","} and source[end + 1:end + 2].isdecimal():
+                if (source[end] in {".", ","} or source[end] in _MINUS_SIGNS) and source[end + 1:end + 2].isdecimal():
                     return False
             if (
-                end > 1 and source[end - 1] in {".", ","}
-                and source[end - 2].isdecimal() and source[end].isdecimal()
+                end > 1
+                and (source[end - 1] in {".", ","} or source[end - 1] in _MINUS_SIGNS)
+                and source[end - 2].isdecimal()
+                and source[end].isdecimal()
             ):
                 return False
         return True
@@ -131,7 +136,7 @@ def _token_spans(value: str, numeric_boundaries: _NumericBoundaries | None = Non
         start = source_spans[match.start()][0]
         end = source_spans[match.end() - 1][1]
         # Token normalization drops '+', but evidence must keep a numeric sign.
-        if numeric_boundaries and start > 0 and value[start - 1] == "+":
+        if numeric_boundaries and start > 0 and value[start - 1] in _PLUS_SIGNS:
             if numeric_boundaries.cuts_number(start) and not numeric_boundaries.cuts_number(start - 1):
                 start -= 1
         spans.append((match.group(0), start, end))
@@ -290,11 +295,15 @@ def _fuzzy_matches(
         return []
 
     source_tokens = [token for token, _, _ in source_spans]
-    anchor_candidates = {token for token in quote_tokens if len(token) >= 5}
-    anchors = sorted(
+    source_counts = Counter(source_tokens)
+    anchor_candidates = {
+        token for token in quote_tokens
+        if len(token) >= 5 and source_counts[token] > 0
+    }
+    anchors = set(sorted(
         anchor_candidates,
-        key=lambda token: (source_tokens.count(token), -len(token), token),
-    )[:4]
+        key=lambda token: (source_counts[token], -len(token), token),
+    )[:4])
     all_positions = [i for i, token in enumerate(source_tokens) if token in anchors]
     positions = _sample_evenly(all_positions, _MAX_ANCHOR_POSITIONS)
     n = len(quote_tokens)
@@ -380,10 +389,11 @@ def _fuzzy_matches(
 def _match_texts(
     quote: str, source: str, limit: int | None = 1, *,
     require_numeric_boundaries: bool = False,
+    min_quote_chars: int = 10,
 ) -> list[_QuoteMatch]:
     q = normalize_text(quote)
     s = normalize_text(source)
-    if len(q) < 10 or not s:
+    if not q or len(q) < max(1, min_quote_chars) or not s:
         return []
 
     numeric_boundaries = _NumericBoundaries(source) if require_numeric_boundaries else None
@@ -422,6 +432,7 @@ def quote_similarity(quote: str, source: str) -> float:
 def quote_matches(
     quote: str, sources: list[Source], per_page_limit: int | None = 1, *,
     require_numeric_boundaries: bool = False,
+    min_quote_chars: int = 10,
 ) -> list[_QuoteMatch]:
     matches: list[_QuoteMatch] = []
     for source in sources:
@@ -429,6 +440,7 @@ def quote_matches(
             for match in _match_texts(
                 quote, page_text, per_page_limit,
                 require_numeric_boundaries=require_numeric_boundaries,
+                min_quote_chars=min_quote_chars,
             ):
                 if match.text is None:
                     continue
@@ -446,6 +458,11 @@ def quote_matches(
 
 def best_quote_match(
     quote: str, sources: list[Source], *, require_numeric_boundaries: bool = False,
+    min_quote_chars: int = 10,
 ) -> _QuoteMatch:
-    matches = quote_matches(quote, sources, require_numeric_boundaries=require_numeric_boundaries)
+    matches = quote_matches(
+        quote, sources,
+        require_numeric_boundaries=require_numeric_boundaries,
+        min_quote_chars=min_quote_chars,
+    )
     return matches[0] if matches else _QuoteMatch()

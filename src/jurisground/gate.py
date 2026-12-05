@@ -17,7 +17,8 @@ def verify_claim(claim: Claim, sources: list[Source], policy: Policy | None = No
     source_by_id = _source_map(sources)
     findings: list[Finding] = []
 
-    if not normalize_text(claim.text):
+    normalized_claim = normalize_text(claim.text)
+    if not normalized_claim:
         findings.append(Finding("empty_claim", "Claim text is empty after normalization."))
         return ClaimResult(claim.id, "unverified", findings=findings)
     if not content_stems(claim.text):
@@ -35,7 +36,9 @@ def verify_claim(claim: Claim, sources: list[Source], policy: Policy | None = No
     if not cited:
         return ClaimResult(claim.id, "unverified", findings=findings)
 
-    if len(claim.quote.strip()) < policy.min_quote_chars:
+    normalized_quote = normalize_text(claim.quote)
+    min_quote_chars = max(1, policy.min_quote_chars)
+    if len(normalized_quote) < min_quote_chars:
         findings.append(Finding("quote_too_short", "Quote is missing or too short to verify."))
         return ClaimResult(claim.id, "unverified", findings=findings)
 
@@ -46,6 +49,7 @@ def verify_claim(claim: Claim, sources: list[Source], policy: Policy | None = No
     matches = quote_matches(
         claim.quote, cited, per_page_limit=page_limit,
         require_numeric_boundaries=policy.require_numbers_in_source,
+        min_quote_chars=min_quote_chars,
     )
 
     def threshold_for(candidate) -> float:
@@ -70,7 +74,9 @@ def verify_claim(claim: Claim, sources: list[Source], policy: Policy | None = No
         match = verified_matches[0]
     else:
         match = matches[0] if matches else best_quote_match(
-            claim.quote, cited, require_numeric_boundaries=policy.require_numbers_in_source,
+            claim.quote, cited,
+            require_numeric_boundaries=policy.require_numbers_in_source,
+            min_quote_chars=min_quote_chars,
         )
 
     matched_source = source_by_id.get(match.source_id or "")
@@ -189,7 +195,7 @@ def verify_claim(claim: Claim, sources: list[Source], policy: Policy | None = No
         ))
 
     if (
-        len(claim.text) > max(120, len(claim.quote) * policy.max_expansion_ratio)
+        len(normalized_claim) > max(120, len(normalized_quote) * policy.max_expansion_ratio)
         and quote_support < policy.min_expansion_support
     ):
         findings.append(Finding(

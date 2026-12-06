@@ -64,7 +64,7 @@ pip install -e .[dev]
 jurisground examples/legal_grounding_demo.json --pretty
 ```
 
-The CLI reads a UTF-8 JSON object; a UTF-8 BOM is accepted. Optional `sources` and `claims` arrays default to empty, and `policy` defaults to an empty object. Source and claim IDs must be nonempty strings. Text fields and entries in `pages` or `source_ids` must be strings; `is_ocr` and policy switches must be booleans. Numeric policy values must be finite numbers, and `min_quote_chars` must be an integer. Unknown policy options are rejected.
+The CLI reads a UTF-8 JSON object; a UTF-8 BOM is accepted. Use `--max-bytes` to adjust the input size limit (default: 25 MiB). Optional `sources` and `claims` arrays default to empty, and `policy` defaults to an empty object. Source and claim IDs must be nonempty strings, and source IDs must be unique. Text fields and entries in `pages` or `source_ids` must be strings; `is_ocr` and policy switches must be booleans. Numeric policy values must be finite and in range (`0` to `1` for thresholds and support ratios, greater than `0` for `max_expansion_ratio`), and `min_quote_chars` must be an integer of at least `1`. Unknown policy options are rejected.
 
 The CLI prints JSON and exits with `0` when the whole batch passes, or `2` for `fail` and `unverified`. Invalid JSON, unreadable files, missing IDs, and invalid field types produce an error on stderr, no JSON output, and exit code `2`. Non-ASCII characters use JSON escapes so output works on Windows consoles; JSON readers recover the original Unicode text.
 
@@ -121,7 +121,7 @@ With `require_numbers_in_source=True` (the default), numbers in the quote are co
 
 For fuzzy or OCR matches, JurisGround can choose another above-threshold fragment when the best text match has different numbers. Candidate search is bounded. This still does not tell you what a number refers to or whether its unit is correct.
 
-Signs are preserved: `-100` and `−100` are both negative, while `+100` matches `100`. Thousands and decimal separators are handled conservatively. Clear formats such as `1,234,567` or `12.500,00` are normalized. Ambiguous forms such as `12,500` are kept as written rather than guessed as `12.5` or `12500`.
+Signs are preserved: `-100`, `−100`, and fullwidth `－100` are negative, while `+100` and `＋100` match `100`. Unicode decimal digits and typographic thousands spaces (such as `\u00a0` and `\u2009`) normalize consistently. Clear formats such as `1,234,567` or `12.500,00` are normalized. Ambiguous forms such as `12,500` are kept as written rather than guessed as `12.5` or `12500`. Dot dates (`12.05.2026`), ISO dates (`2026-05-12`), version numbers (`1.2.3`), and hyphenated numeric codes (`123-456-32-18`) are preserved as complete tokens.
 
 `require_numbers_in_quote=False` disables claim-to-quote number membership. `require_numbers_in_source=False` disables source and matched-fragment number checks.
 
@@ -133,7 +133,7 @@ Signs are preserved: `-100` and `−100` are both negative, while `+100` matches
 
 Claims with one or two usable tokens are checked too. Zero lexical overlap always fails, even when `min_claim_support` is zero. Positive overlap must meet the configured threshold. An `unverified` result may return before quote matching; default zero scores on that path are not measurements.
 
-Tokens containing only separators, such as `---` or `___`, are not usable claim content. Digit-only integers use the same numeric normalization during lexical scoring, so `00100` and `100` compare equally.
+Tokens containing only separators, such as `---` or `___`, are not usable claim content. Numeric tokens use the same canonical normalization during lexical scoring, so `00100` matches `100` and `92 250,00` matches `92250`, while `00.001` and `0.1` remain distinct. Non-decimal digit symbols such as `➀` are preserved as usable content tokens.
 
 ### Migrating from 0.2.0
 
@@ -145,7 +145,7 @@ Only the first three fields (`quote_threshold`, `ocr_quote_threshold`, `min_clai
 
 ## Regression cases
 
-The test suite comprises **465 pytest regression tests** (validated across Python 3.10–3.12), **22 audit blocker reproductions**, and **175 clean-install CLI checks**, covering fabricated quotations, changed numeric facts, missing citations, OCR-like text, unsupported claims, and valid grounded claims.
+The test suite comprises **541 pytest regression tests** (validated across Python 3.10, 3.11, and 3.12 in CI), **22 audit blocker reproductions**, and **175 clean-install CLI checks**, covering fabricated quotations, changed numeric facts, dates and identifiers, missing citations, OCR-like text, unsupported claims, and valid grounded claims.
 
 Run:
 
@@ -168,7 +168,7 @@ Lexical overlap is deliberately simple. It is not semantic entailment. The defau
 
 Lexical overlap can miss negation and changes in who did what. For example, `did not pay` and `did pay` can receive the same score. A matching quote is not proof that a paraphrase follows from it.
 
-The number parser does not infer a locale beyond the conservative separator rules above, and it does not know what a number refers to. With numeric checks disabled, lexical scoring can also conflate `00.001` with `0.1`; the dingbat digit `➀` is still unsupported. Those two cases are tracked as expected failures. A PASS is only a grounding check; it is not final approval of a document.
+The number parser does not infer a locale beyond the conservative separator rules above, and it does not know what a number refers to. A PASS is only a grounding check; it is not final approval of a document.
 
 ## Origin
 

@@ -39,6 +39,12 @@ _SUFFIX_RANGE_RE = re.compile(
     r"(?P<separator>\s*[-–—−]\s*)(?!art\.)(?P<suffix>[a-z]+)(?!\w)",
     re.IGNORECASE,
 )
+_FOLLOWING_WORD_RE = re.compile(r"\s+\w")
+_PROSE_AFTER_DASH_WORDS = frozenset({
+    "w", "z", "i", "a", "o", "u",
+    "na", "do", "od", "po", "za", "to", "co", "by", "bo", "ze", "we", "ma", "sa",
+    "nie", "lub", "czy", "ale", "jak", "gdy", "ten", "tej", "tym", "tak", "juz", "tez",
+})
 
 
 def parse_polish_citations(text: str) -> list[PolishLegalCitation]:
@@ -50,10 +56,19 @@ def parse_polish_citations(text: str) -> list[PolishLegalCitation]:
             continue
         suffix_range = _SUFFIX_RANGE_RE.match(text, end)
         if suffix_range and match.lastgroup != "act":
+            separator = suffix_range.group("separator")
+            suffix = suffix_range.group("suffix")
             unit = match.group(match.lastgroup)
             suffix_length = 2 if match.lastgroup == "letter" else sum(char.isalpha() for char in unit)
-            if len(suffix_range.group("separator")) == 1 or len(suffix_range.group("suffix")) <= suffix_length:
-                continue
+            spaced_em_dash = "\u2014" in separator and len(separator) > 1
+            spaced_prose_word = (
+                len(separator) > 1
+                and suffix.lower() in _PROSE_AFTER_DASH_WORDS
+                and bool(_FOLLOWING_WORD_RE.match(text, suffix_range.end()))
+            )
+            if not spaced_em_dash and not spaced_prose_word:
+                if len(separator) == 1 or len(suffix) <= suffix_length:
+                    continue
         citations.append(
             PolishLegalCitation(
                 raw=text[start:end],

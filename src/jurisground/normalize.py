@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import unicodedata
 
-from .numbers import number_tokens
+from .numbers import _NUMBER_RE, _canonical_number, number_tokens
 
 _GENERIC_STOPWORDS = {
     "and", "the", "that", "this", "with", "from", "into", "than", "then", "for", "are", "was",
@@ -28,15 +28,33 @@ def token_text(value: str) -> str:
     return re.sub(r"\s+", " ", "".join(chars)).strip()
 
 
-def content_tokens(value: str) -> list[str]:
-    out: list[str] = []
-    for token in token_text(value).split():
+def _text_segment_tokens(segment: str, out: list[str]) -> None:
+    if not segment:
+        return
+    chars = [ch if (ch.isalnum() or ch in "_-") else " " for ch in segment]
+    for token in "".join(chars).split():
         if token in _GENERIC_STOPWORDS or not any(char.isalnum() for char in token):
             continue
-        if token.isdigit() or (token.startswith("-") and token[1:].isdigit()):
+        if token.isdecimal() or (token.startswith("-") and token[1:].isdecimal()):
             out.extend(number_tokens(token))
-        elif len(token) >= 3:
+        elif token.isdigit() or len(token) >= 3:
             out.append(token)
+
+
+def content_tokens(value: str) -> list[str]:
+    normalized = normalize_text(value)
+    if not normalized:
+        return []
+    out: list[str] = []
+    cursor = 0
+    for match in _NUMBER_RE.finditer(normalized):
+        start, end = match.span()
+        if start > cursor:
+            _text_segment_tokens(normalized[cursor:start], out)
+        out.append(_canonical_number(match.group("sign"), match.group("body")))
+        cursor = end
+    if cursor < len(normalized):
+        _text_segment_tokens(normalized[cursor:], out)
     return out
 
 

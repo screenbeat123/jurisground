@@ -55,8 +55,24 @@ def _boolean(value, location: str) -> bool:
     return value
 
 
-def _load(path: str) -> dict:
-    text = Path(path).read_text(encoding="utf-8-sig")
+_DEFAULT_MAX_BYTES = 25 * 1024 * 1024
+_UNIT_INTERVAL_OPTIONS = frozenset({
+    "quote_threshold",
+    "ocr_quote_threshold",
+    "min_claim_support",
+    "min_expansion_support",
+})
+
+
+def _load(path: str, *, max_bytes: int = _DEFAULT_MAX_BYTES) -> dict:
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1:
+        raise ValueError("--max-bytes must be a positive integer")
+    file_path = Path(path)
+    with file_path.open("rb") as handle:
+        raw = handle.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"input file exceeds --max-bytes limit ({max_bytes} bytes)")
+    text = raw.decode("utf-8-sig")
     return _object(json.loads(text, parse_float=_finite_float, parse_constant=_invalid_constant), "input")
 
 
@@ -97,6 +113,8 @@ def _policy(value) -> Policy:
         elif isinstance(default, int):
             if type(value) is not int:
                 raise ValueError(f"{location} must be an integer")
+            if value < 1:
+                raise ValueError(f"{location} must be at least 1")
         else:
             if type(value) not in (int, float):
                 raise ValueError(f"{location} must be a finite number")
@@ -106,6 +124,10 @@ def _policy(value) -> Policy:
                 finite = False
             if not finite:
                 raise ValueError(f"{location} must be a finite number")
+            if name in _UNIT_INTERVAL_OPTIONS and not (0.0 <= value <= 1.0):
+                raise ValueError(f"{location} must be between 0 and 1")
+            if name == "max_expansion_ratio" and value <= 0.0:
+                raise ValueError(f"{location} must be greater than 0")
     return Policy(**options)
 
 
@@ -113,20 +135,31 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Check quotes, numbers, and source references in LLM output.")
     parser.add_argument("input", help="JSON file containing sources and claims")
     parser.add_argument("--pretty", action="store_true", help="Pretty-print JSON output")
+    parser.add_argument(
+        "--max-bytes",
+        type=int,
+        default=_DEFAULT_MAX_BYTES,
+        help=f"Maximum input file size in bytes (default: {_DEFAULT_MAX_BYTES})",
+    )
     args = parser.parse_args()
 
     try:
-        payload = _load(args.input)
+        payload = _load(args.input, max_bytes=args.max_bytes)
         sources = [
             _source(item, f"sources[{index}]")
             for index, item in enumerate(_array(payload.get("sources", []), "sources"))
         ]
+        seen_source_ids: set[str] = set()
+        for index, source in enumerate(sources):
+            if source.id in seen_source_ids:
+                raise ValueError(f"sources[{index}].id duplicates source id {ascii(source.id)}")
+            seen_source_ids.add(source.id)
         claims = [
             _claim(item, f"claims[{index}]")
             for index, item in enumerate(_array(payload.get("claims", []), "claims"))
         ]
         policy = _policy(payload.get("policy", {}))
-    except (OSError, UnicodeError, ValueError, RecursionError) as error:
+    except (OSError, UnicodeError, ValueError, TypeError, RecursionError) as error:
         message = f"jurisground: invalid input: {error}"
         print(message.encode("ascii", errors="backslashreplace").decode("ascii"), file=sys.stderr)
         return 2

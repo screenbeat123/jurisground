@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 
 from .models import Source
-from .normalize import normalize_text, token_text
+from .normalize import content_stems, normalize_text, token_text
 from .numbers import _MINUS_SIGNS, _PLUS_SIGNS, _SIGN_CHARS, _number_spans, number_tokens
 
 
@@ -16,6 +17,8 @@ _MAX_WINDOWS = 900
 _REFINEMENT_BUDGET = 160
 _MAX_ANCHOR_POSITIONS = 120
 _NUMERIC_WINDOW_BUDGET = _MAX_WINDOWS // 3
+_ASCII_NONSPACE_RE = re.compile(r"\S+")
+_TOKEN_RE = re.compile(r"[\w-]+", flags=re.UNICODE)
 
 
 @dataclass(frozen=True)
@@ -71,11 +74,18 @@ class _NumericBoundaries:
 
 def _normalization_clusters(value: str):
     index = 0
-    while index < len(value):
+    length = len(value)
+    while index < length:
+        ch = value[index]
+        if ord(ch) < 128 and (index + 1 == length or ord(value[index + 1]) < 128):
+            yield index, index + 1, ch
+            index += 1
+            continue
+
         start = index
         index += 1
 
-        while index < len(value):
+        while index < length:
             next_char = value[index]
             if unicodedata.combining(next_char):
                 index += 1
@@ -96,19 +106,39 @@ def _normalization_clusters(value: str):
 
 
 def _normalized_with_spans(value: str) -> tuple[str, list[tuple[int, int]]]:
+    if not value:
+        return "", []
+    if value.isascii():
+        lower = value.lower()
+        parts: list[str] = []
+        spans: list[tuple[int, int]] = []
+        prev_end: int | None = None
+        for match in _ASCII_NONSPACE_RE.finditer(lower):
+            start, end = match.span()
+            if prev_end is not None:
+                parts.append(" ")
+                spans.append((prev_end, start))
+            parts.append(match.group(0))
+            spans.extend(zip(range(start, end), range(start + 1, end + 1)))
+            prev_end = end
+        return "".join(parts), spans
+
     chars: list[str] = []
-    spans: list[tuple[int, int]] = []
+    spans = []
     pending_space: tuple[int, int] | None = None
 
     for start, end, chunk in _normalization_clusters(value):
-        piece = unicodedata.normalize("NFKC", chunk)
-        piece = (
-            piece.replace("\u00ad", "")
-            .replace("\u00a0", " ")
-            .replace("\u202f", " ")
-            .replace("\u2212", "-")
-            .casefold()
-        )
+        if end - start == 1 and ord(chunk) < 128:
+            piece = chunk.lower()
+        else:
+            piece = unicodedata.normalize("NFKC", chunk)
+            piece = (
+                piece.replace("\u00ad", "")
+                .replace("\u00a0", " ")
+                .replace("\u202f", " ")
+                .replace("\u2212", "-")
+                .casefold()
+            )
         for out in piece:
             if out.isspace():
                 if chars:
@@ -129,10 +159,14 @@ def _normalized_with_spans(value: str) -> tuple[str, list[tuple[int, int]]]:
     return "".join(chars), spans
 
 
-def _token_spans(value: str, numeric_boundaries: _NumericBoundaries | None = None) -> list[tuple[str, int, int]]:
-    normalized, source_spans = _normalized_with_spans(value)
+def _token_spans_from_normalized(
+    value: str,
+    normalized: str,
+    source_spans: list[tuple[int, int]],
+    numeric_boundaries: _NumericBoundaries | None = None,
+) -> list[tuple[str, int, int]]:
     spans: list[tuple[str, int, int]] = []
-    for match in re.finditer(r"[\w-]+", normalized, flags=re.UNICODE):
+    for match in _TOKEN_RE.finditer(normalized):
         start = source_spans[match.start()][0]
         end = source_spans[match.end() - 1][1]
         # Token normalization drops '+', but evidence must keep a numeric sign.
@@ -141,6 +175,89 @@ def _token_spans(value: str, numeric_boundaries: _NumericBoundaries | None = Non
                 start -= 1
         spans.append((match.group(0), start, end))
     return spans
+
+
+def _token_spans(value: str, numeric_boundaries: _NumericBoundaries | None = None) -> list[tuple[str, int, int]]:
+    normalized, source_spans = _normalized_with_spans(value)
+    return _token_spans_from_normalized(value, normalized, source_spans, numeric_boundaries)
+
+
+class _PageCache:
+    __slots__ = (
+        "raw",
+        "_normalized_spans",
+        "_numeric_boundaries",
+        "_token_data",
+        "_numbers",
+        "_stems",
+    )
+
+    def __init__(self, raw: str):
+        self.raw = raw
+        self._normalized_spans: tuple[str, list[tuple[int, int]]] | None = None
+        self._numeric_boundaries: _NumericBoundaries | None = None
+        self._token_data: dict[
+            bool,
+            tuple[
+                list[tuple[str, int, int]],
+                list[str],
+                Counter[str],
+                dict[str, list[int]],
+                dict[str, list[int]],
+            ],
+        ] = {}
+        self._numbers: list[str] | None = None
+        self._stems: frozenset[str] | None = None
+
+    def normalized_and_spans(self) -> tuple[str, list[tuple[int, int]]]:
+        if self._normalized_spans is None:
+            self._normalized_spans = _normalized_with_spans(self.raw)
+        return self._normalized_spans
+
+    def numeric_boundaries(self) -> _NumericBoundaries:
+        if self._numeric_boundaries is None:
+            self._numeric_boundaries = _NumericBoundaries(self.raw)
+        return self._numeric_boundaries
+
+    def token_data(
+        self, require_numeric_boundaries: bool,
+    ) -> tuple[
+        list[tuple[str, int, int]],
+        list[str],
+        Counter[str],
+        dict[str, list[int]],
+        dict[str, list[int]],
+    ]:
+        cached = self._token_data.get(require_numeric_boundaries)
+        if cached is not None:
+            return cached
+        normalized, source_spans = self.normalized_and_spans()
+        boundaries = self.numeric_boundaries() if require_numeric_boundaries else None
+        spans = _token_spans_from_normalized(self.raw, normalized, source_spans, boundaries)
+        tokens = [token for token, _, _ in spans]
+        counts = Counter(tokens)
+        positions: dict[str, list[int]] = {}
+        numeric_positions: dict[str, list[int]] = {}
+        for index, token in enumerate(tokens):
+            positions.setdefault(token, []).append(index)
+            first = token[0]
+            if first.isdecimal() or first == "-":
+                numeric_value = _canonical_integer_token(token)
+                if numeric_value is not None:
+                    numeric_positions.setdefault(numeric_value, []).append(index)
+        cached = (spans, tokens, counts, positions, numeric_positions)
+        self._token_data[require_numeric_boundaries] = cached
+        return cached
+
+    def numbers(self) -> list[str]:
+        if self._numbers is None:
+            self._numbers = number_tokens(self.raw)
+        return self._numbers
+
+    def stems(self) -> frozenset[str]:
+        if self._stems is None:
+            self._stems = frozenset(content_stems(self.raw))
+        return self._stems
 
 
 def _sample_evenly(values: list[int] | list[tuple[int, int]], limit: int):
@@ -170,7 +287,12 @@ def _canonical_integer_token(token: str) -> str | None:
     return value if re.fullmatch(r"-?\d+", value) else None
 
 
-def _numeric_candidate_windows(quote_tokens: list[str], source_tokens: list[str]) -> list[tuple[int, int]]:
+def _numeric_candidate_windows(
+    quote_tokens: list[str],
+    source_tokens: list[str],
+    min_window: int,
+    source_numeric_positions: dict[str, list[int]] | None = None,
+) -> list[tuple[int, int]]:
     quote_positions: dict[str, list[int]] = {}
     for index, token in enumerate(quote_tokens):
         value = _canonical_integer_token(token)
@@ -180,11 +302,17 @@ def _numeric_candidate_windows(quote_tokens: list[str], source_tokens: list[str]
     if not quote_positions:
         return []
 
-    source_positions: dict[str, list[int]] = {value: [] for value in quote_positions}
-    for index, token in enumerate(source_tokens):
-        value = _canonical_integer_token(token)
-        if value in source_positions:
-            source_positions[value].append(index)
+    if source_numeric_positions is not None:
+        source_positions = {
+            value: source_numeric_positions.get(value, [])
+            for value in quote_positions
+        }
+    else:
+        source_positions = {value: [] for value in quote_positions}
+        for index, token in enumerate(source_tokens):
+            value = _canonical_integer_token(token)
+            if value in source_positions:
+                source_positions[value].append(index)
 
     groups = [
         (len(positions), value, positions)
@@ -202,7 +330,7 @@ def _numeric_candidate_windows(quote_tokens: list[str], source_tokens: list[str]
             for source_index in _sample_evenly(positions, per_quote_limit):
                 first = source_index - quote_index
                 last = first + len(quote_tokens)
-                if first < 0 or last > len(source_tokens) or last - first < 3:
+                if first < 0 or last > len(source_tokens) or last - first < min_window:
                     continue
                 windows.append((first, last))
 
@@ -234,13 +362,27 @@ def _refine_fuzzy_match(
     last: int,
     score: float,
     quote_token_count: int,
+    min_window: int,
     budget: int,
     numeric_boundaries: _NumericBoundaries | None = None,
+    matcher: SequenceMatcher | None = None,
+    score_cache: dict[str, float] | None = None,
 ) -> tuple[_QuoteMatch, int]:
     best = _fuzzy_match(source, source_spans, source_tokens, target, first, last, score)
     used = 0
     radius = max(2, quote_token_count // 5)
     adjustments = _boundary_adjustments(radius)
+    if matcher is None:
+        matcher = SequenceMatcher(None, "", target)
+
+    def score_candidate(candidate: str) -> float:
+        if score_cache is not None and candidate in score_cache:
+            return score_cache[candidate]
+        matcher.set_seq1(candidate)
+        value = matcher.ratio()
+        if score_cache is not None:
+            score_cache[candidate] = value
+        return value
 
     for move_first in (True, False, True, False):
         if used >= budget:
@@ -251,14 +393,14 @@ def _refine_fuzzy_match(
                 if delta == 0 or used >= budget:
                     continue
                 candidate_first = first + delta
-                if candidate_first < 0 or last - candidate_first < 3:
+                if candidate_first < 0 or last - candidate_first < min_window:
                     continue
                 if numeric_boundaries and not numeric_boundaries.accepts(
                     source_spans[candidate_first][1], source_spans[last - 1][2],
                 ):
                     continue
                 candidate = " ".join(source_tokens[candidate_first:last])
-                candidate_score = SequenceMatcher(None, target, candidate).ratio()
+                candidate_score = score_candidate(candidate)
                 used += 1
                 if candidate_score > best.score:
                     first = candidate_first
@@ -269,14 +411,14 @@ def _refine_fuzzy_match(
                 if delta == 0 or used >= budget:
                     continue
                 candidate_last = last + delta
-                if candidate_last > len(source_spans) or candidate_last - first < 3:
+                if candidate_last > len(source_spans) or candidate_last - first < min_window:
                     continue
                 if numeric_boundaries and not numeric_boundaries.accepts(
                     source_spans[first][1], source_spans[candidate_last - 1][2],
                 ):
                     continue
                 candidate = " ".join(source_tokens[first:candidate_last])
-                candidate_score = SequenceMatcher(None, target, candidate).ratio()
+                candidate_score = score_candidate(candidate)
                 used += 1
                 if candidate_score > best.score:
                     last = candidate_last
@@ -288,14 +430,25 @@ def _refine_fuzzy_match(
 def _fuzzy_matches(
     quote: str, source: str, limit: int | None,
     numeric_boundaries: _NumericBoundaries | None = None,
+    page_cache: _PageCache | None = None,
 ) -> list[_QuoteMatch]:
     quote_tokens = token_text(quote).split()
-    source_spans = _token_spans(source, numeric_boundaries)
-    if len(quote_tokens) < 3 or not source_spans:
+    if page_cache is not None:
+        source_spans, source_tokens, source_counts, source_token_positions, source_numeric_positions = (
+            page_cache.token_data(numeric_boundaries is not None)
+        )
+    else:
+        source_spans = _token_spans(source, numeric_boundaries)
+        source_tokens = [token for token, _, _ in source_spans]
+        source_counts = Counter(source_tokens)
+        source_token_positions = None
+        source_numeric_positions = None
+
+    if not quote_tokens or not source_spans:
         return []
 
-    source_tokens = [token for token, _, _ in source_spans]
-    source_counts = Counter(source_tokens)
+    n = len(quote_tokens)
+    min_window = min(3, n)
     anchor_candidates = {
         token for token in quote_tokens
         if len(token) >= 5 and source_counts[token] > 0
@@ -304,17 +457,21 @@ def _fuzzy_matches(
         anchor_candidates,
         key=lambda token: (source_counts[token], -len(token), token),
     )[:4])
-    all_positions = [i for i, token in enumerate(source_tokens) if token in anchors]
+    if source_token_positions is not None:
+        all_positions = sorted(pos for anchor in anchors for pos in source_token_positions[anchor])
+    else:
+        all_positions = [i for i, token in enumerate(source_tokens) if token in anchors]
     positions = _sample_evenly(all_positions, _MAX_ANCHOR_POSITIONS)
-    n = len(quote_tokens)
 
-    priority_candidates = _numeric_candidate_windows(quote_tokens, source_tokens)
+    priority_candidates = _numeric_candidate_windows(
+        quote_tokens, source_tokens, min_window, source_numeric_positions,
+    )
     coverage_candidates: list[tuple[int, int]] = []
 
     for pos in positions:
         lo = max(0, pos - n)
         hi = min(len(source_spans), pos + 2 * n)
-        sizes = {max(3, int(n * 0.8)), n, int(n * 1.2) + 1}
+        sizes = {max(min_window, int(n * 0.8)), n, int(n * 1.2) + 1}
         for size in sizes:
             step = max(1, n // 5)
             for off in range(lo, max(lo + 1, hi - size + 1), step):
@@ -327,6 +484,13 @@ def _fuzzy_matches(
             for i in range(0, max(1, len(source_spans) - n + 1), step)
         ]
 
+    priority_candidates = list(dict.fromkeys(priority_candidates))
+    priority_set = set(priority_candidates)
+    coverage_candidates = [
+        bounds for bounds in dict.fromkeys(coverage_candidates)
+        if bounds not in priority_set
+    ]
+
     if numeric_boundaries:
         def whole_number_window(bounds: tuple[int, int]) -> bool:
             first, last = bounds
@@ -335,22 +499,21 @@ def _fuzzy_matches(
         priority_candidates = [bounds for bounds in priority_candidates if whole_number_window(bounds)]
         coverage_candidates = [bounds for bounds in coverage_candidates if whole_number_window(bounds)]
 
-    priority_candidates = list(dict.fromkeys(priority_candidates))
-    priority_set = set(priority_candidates)
-    coverage_candidates = [
-        bounds for bounds in dict.fromkeys(coverage_candidates)
-        if bounds not in priority_set
-    ]
-
     priority_candidates = priority_candidates[:_NUMERIC_WINDOW_BUDGET]
     remaining = _MAX_WINDOWS - len(priority_candidates)
     selected_candidates = priority_candidates + _sample_evenly(coverage_candidates, remaining)
 
     target = " ".join(quote_tokens)
+    matcher = SequenceMatcher(None, "", target)
+    score_cache: dict[str, float] = {}
     scored: list[tuple[float, int, int]] = []
     for first, last in selected_candidates:
         candidate = " ".join(source_tokens[first:last])
-        score = SequenceMatcher(None, target, candidate).ratio()
+        score = score_cache.get(candidate)
+        if score is None:
+            matcher.set_seq1(candidate)
+            score = matcher.ratio()
+            score_cache[candidate] = score
         scored.append((score, first, last))
         if limit == 1 and score >= 0.985:
             break
@@ -358,11 +521,16 @@ def _fuzzy_matches(
     if not scored:
         return []
 
-    separation = max(2, n // 2)
+    separation = max(1, n // 2) if n < 4 else max(2, n // 2)
     seeds: list[tuple[float, int, int]] = []
+    seed_starts: list[int] = []
     for score, first, last in sorted(scored, reverse=True):
-        if any(abs(first - seed_first) < separation for _, seed_first, _ in seeds):
+        idx = bisect_left(seed_starts, first)
+        if idx > 0 and first - seed_starts[idx - 1] < separation:
             continue
+        if idx < len(seed_starts) and seed_starts[idx] - first < separation:
+            continue
+        seed_starts.insert(idx, first)
         seeds.append((score, first, last))
         if limit is not None and len(seeds) >= limit:
             break
@@ -375,8 +543,8 @@ def _fuzzy_matches(
             seed_count_left = refine_count - index
             budget = remaining_budget // seed_count_left if seed_count_left else 0
             match, used = _refine_fuzzy_match(
-                source, source_spans, source_tokens, target, first, last, score, n, budget,
-                numeric_boundaries,
+                source, source_spans, source_tokens, target, first, last, score, n, min_window, budget,
+                numeric_boundaries, matcher, score_cache,
             )
             remaining_budget -= used
         else:
@@ -390,13 +558,16 @@ def _match_texts(
     quote: str, source: str, limit: int | None = 1, *,
     require_numeric_boundaries: bool = False,
     min_quote_chars: int = 10,
+    page_cache: _PageCache | None = None,
 ) -> list[_QuoteMatch]:
     q = normalize_text(quote)
-    s = normalize_text(source)
-    if not q or len(q) < max(1, min_quote_chars) or not s:
+    if not q or len(q) < max(1, min_quote_chars) or not source:
         return []
 
-    numeric_boundaries = _NumericBoundaries(source) if require_numeric_boundaries else None
+    if page_cache is None:
+        page_cache = _PageCache(source)
+
+    numeric_boundaries = page_cache.numeric_boundaries() if require_numeric_boundaries else None
     start = source.find(quote)
     while start >= 0:
         end = start + len(quote)
@@ -404,7 +575,9 @@ def _match_texts(
             return [_QuoteMatch(score=1.0, start=start, end=end, text=source[start:end], method="exact")]
         start = source.find(quote, start + 1)
 
-    normalized_source, source_spans = _normalized_with_spans(source)
+    normalized_source, source_spans = page_cache.normalized_and_spans()
+    if not normalized_source:
+        return []
     pos = normalized_source.find(q)
     while pos >= 0:
         start = source_spans[pos][0]
@@ -417,7 +590,7 @@ def _match_texts(
             return [_QuoteMatch(score=1.0, start=start, end=end, text=matched_text, method="normalized")]
         pos = normalized_source.find(q, pos + 1)
 
-    return _fuzzy_matches(quote, source, limit, numeric_boundaries)
+    return _fuzzy_matches(quote, source, limit, numeric_boundaries, page_cache)
 
 
 def _match_text(quote: str, source: str) -> _QuoteMatch:
@@ -433,14 +606,17 @@ def quote_matches(
     quote: str, sources: list[Source], per_page_limit: int | None = 1, *,
     require_numeric_boundaries: bool = False,
     min_quote_chars: int = 10,
+    page_cache_getter: Callable[[str, int, str], _PageCache] | None = None,
 ) -> list[_QuoteMatch]:
     matches: list[_QuoteMatch] = []
     for source in sources:
         for page_index, page_text in enumerate(source.page_texts(), start=1):
+            cache = page_cache_getter(source.id, page_index, page_text) if page_cache_getter else None
             for match in _match_texts(
                 quote, page_text, per_page_limit,
                 require_numeric_boundaries=require_numeric_boundaries,
                 min_quote_chars=min_quote_chars,
+                page_cache=cache,
             ):
                 if match.text is None:
                     continue

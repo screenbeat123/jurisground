@@ -20,6 +20,9 @@ from jurisground.numbers import number_tokens
         ("−0,000", ["0"]),
         ("92 250,00", ["92250"]),
         ("92\u00a0250.00", ["92250"]),
+        ("92  250,00", ["92250"]),
+        ("92\n250,00", ["92250"]),
+        ("92\u2002250,00", ["92250"]),
         ("092250", ["92250"]),
         ("1,234,567", ["1234567"]),
         ("1.234.567", ["1234567"]),
@@ -27,6 +30,29 @@ from jurisground.numbers import number_tokens
         ("1.234.567,89", ["1234567.89"]),
         ("12,500.00", ["12500"]),
         ("12.500,00", ["12500"]),
+        ("1234,500", ["1234.5"]),
+        ("001.002.003", ["001.002.003"]),
+        ("0.001.002", ["0.001.002"]),
+        ("wynosi .5", ["0.5"]),
+        ("wynosi -.5", ["-0.5"]),
+        ("wynosi .500", ["0.5"]),
+        ("art.5", ["5"]),
+        ("10\u00ad00", ["1000"]),
+        ("-\u00ad100", ["-100"]),
+        ("\uff11\uff12\uff0e\uff15\uff10", ["12.5"]),
+        ("1 000-2 000", ["1000-2000"]),
+        ("PLN 12 500-15 000", ["12500-15000"]),
+        ("100+200 = 300", ["100", "200", "300"]),
+        ("AB+200", []),
+        ("12 500x", []),
+        ("100zł", ["100"]),
+        ("PLN100", ["100"]),
+        ("EUR-50,25", ["-50.25"]),
+        ("XPLN100", []),
+        ("100złoty", []),
+        ("12/05/2026", ["12/05/2026"]),
+        ("10:15", ["10:15"]),
+        ("1/2", ["1/2"]),
     ],
 )
 def test_number_token_normalization(raw, expected):
@@ -143,6 +169,7 @@ def test_cli_rejects_lost_numeric_sign(tmp_path):
 
     process = subprocess.run(
         [sys.executable, "-m", "jurisground.cli", str(path)],
+        check=False,
         capture_output=True,
         text=True,
         timeout=10,
@@ -152,3 +179,53 @@ def test_cli_rejects_lost_numeric_sign(tmp_path):
     payload = json.loads(process.stdout)
     assert payload["status"] == "fail"
     assert payload["claims"][0]["evidence_numbers"] == ["-100"]
+
+
+@pytest.mark.parametrize(
+    ("source_text", "claim_text"),
+    [
+        ("Kwota należna wynosi 100zł według protokołu.", "Kwota należna wynosi 900zł według protokołu."),
+        ("Kwota należna wynosi 100 zł według protokołu.", "Kwota należna wynosi 900zł według protokołu."),
+        ("Kwota należna wynosi PLN100 według protokołu.", "Kwota należna wynosi PLN900 według protokołu."),
+        ("Kwota należna wynosi .5 według protokołu.", "Kwota należna wynosi 5 według protokołu."),
+        ("Wyliczenie wynosi 100+200 = 300 EUR.", "Wyliczenie wynosi 100+999 = 300 EUR."),
+        ("Data podpisania dokumentu to 12/05/2026.", "Data podpisania dokumentu to 05/12/2026."),
+        ("Spotkanie odbyło się o 10:15.", "Spotkanie odbyło się o 15:10."),
+        ("Udział w kapitale wynosi 1/2.", "Udział w kapitale wynosi 2/1."),
+    ],
+)
+def test_attached_currencies_leading_decimals_operators_and_compound_tokens_fail_when_changed(
+    source_text, claim_text,
+):
+    result = verify_claim(
+        Claim("C1", claim_text, source_text, ("S1",)),
+        [Source("S1", source_text)],
+    )
+    assert result.status == "fail"
+    assert "number_not_in_quote" in {f.code for f in result.findings}
+
+
+@pytest.mark.parametrize(
+    ("source_text", "quote_text", "expected_numbers"),
+    [
+        ("Kwota należna wynosi 1  200 według protokołu.", "Kwota należna wynosi 1 200 według protokołu.", ["1200"]),
+        ("Kwota należna wynosi 92\n250,00 PLN.", "Kwota należna wynosi 92 250,00 PLN.", ["92250"]),
+        ("Kwota należna wynosi 92\u2002250,00 PLN.", "Kwota należna wynosi 92 250,00 PLN.", ["92250"]),
+        ("The invoice total was 10\u00ad00 EUR.", "The invoice total was 1000 EUR.", ["1000"]),
+        (
+            "Kwota należna wynosi \uff11\uff12\uff0e\uff15\uff10 według protokołu.",
+            "Kwota należna wynosi 12.50 według protokołu.",
+            ["12.5"],
+        ),
+    ],
+)
+def test_unicode_punctuation_soft_hyphen_and_spaces_match_normalized_quote(
+    source_text, quote_text, expected_numbers,
+):
+    result = verify_claim(
+        Claim("C1", quote_text, quote_text, ("S1",)),
+        [Source("S1", source_text)],
+    )
+    assert result.status == "pass"
+    assert result.match_method == "normalized"
+    assert result.quote_numbers == result.evidence_numbers == expected_numbers

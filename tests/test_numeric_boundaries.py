@@ -3,7 +3,6 @@ import pytest
 from jurisground import Claim, Policy, Source, verify_claim
 from jurisground.quotes import quote_matches
 
-
 CUT_NUMBERS = [
     ("-100", "100", "start"),
     ("\u2212100", "100", "start"),
@@ -25,6 +24,12 @@ CUT_NUMBERS = [
     ("AB-100", "-100", "start"),
     ("100x", "100", "end"),
     ("100.000x", "100.", "end"),
+    ("1  200", "200", "start"),
+    ("-\u00ad100", "100", "start"),
+    (".5", "5", "start"),
+    ("1 000-2 000", "1", "end"),
+    ("12/05/2026", "12", "end"),
+    ("10:15", "10", "end"),
 ]
 
 

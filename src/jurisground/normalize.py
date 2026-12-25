@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import unicodedata
 
-from .numbers import _NUMBER_RE, _canonical_number, number_tokens
+from .numbers import _canonical_number, _iter_number_matches, number_tokens
 
 _GENERIC_STOPWORDS = {
     "and", "the", "that", "this", "with", "from", "into", "than", "then", "for", "are", "was",
@@ -47,11 +47,10 @@ def content_tokens(value: str) -> list[str]:
         return []
     out: list[str] = []
     cursor = 0
-    for match in _NUMBER_RE.finditer(normalized):
-        start, end = match.span()
+    for start, end, sign, body in _iter_number_matches(normalized):
         if start > cursor:
             _text_segment_tokens(normalized[cursor:start], out)
-        out.append(_canonical_number(match.group("sign"), match.group("body")))
+        out.append(_canonical_number(sign, body))
         cursor = end
     if cursor < len(normalized):
         _text_segment_tokens(normalized[cursor:], out)

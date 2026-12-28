@@ -5,7 +5,7 @@ import sys
 import pytest
 
 from jurisground import Claim, Policy, Source, verify_batch, verify_claim
-
+from jurisground.normalize import content_tokens
 
 SOURCE_TEXT = "The court dismissed the claim because causation was not proven."
 
@@ -85,6 +85,7 @@ def test_cli_returns_status_and_exit_code(tmp_path, text, status, exit_code):
     }), encoding="utf-8")
     process = subprocess.run(
         [sys.executable, "-m", "jurisground.cli", str(path)],
+        check=False,
         capture_output=True, text=True, timeout=10,
     )
     assert process.returncode == exit_code, process.stderr
@@ -191,3 +192,29 @@ def test_different_integers_have_no_overlap(text, amount, check_numbers):
     assert result.status == "fail"
     assert result.claim_support == 0
     assert "claim_not_supported" in {finding.code for finding in result.findings}
+
+
+def test_polish_substantive_words_are_usable_claim_content():
+    source = "W aktach stwierdzono brak danych oraz informacji o umowie."
+    result = verify_claim(Claim("C1", "Brak danych.", source, ("S1",)), [Source("S1", source)])
+    assert result.status == "pass"
+    assert result.claim_support == 1.0
+
+
+def test_rejected_numeric_identifiers_do_not_leak_bare_numbers_into_lexical_support():
+    source = "The reference code was 100.000x in the log."
+    result = verify_claim(
+        Claim("C1", "100", source, ("S1",)),
+        [Source("S1", source)],
+        Policy(require_numbers_in_quote=False, require_numbers_in_source=False),
+    )
+    assert result.status == "fail"
+    assert result.claim_support == 0.0
+    assert content_tokens("100.000x") == ["100.000x"]
+    assert content_tokens("12.05.2026x") == ["12.05.2026x"]
+
+
+def test_hyphenated_number_word_and_superscript_footnotes_tokenize_cleanly():
+    assert content_tokens("100-word summary") == ["100", "word", "summary"]
+    assert content_tokens("kwotę 1000\u00b9 PLN") == ["kwotę", "1000\u00b9", "pln"]
+    assert content_tokens("art. 358\u00b9 k.c.") != content_tokens("art. 3581 k.c.")

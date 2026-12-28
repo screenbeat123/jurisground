@@ -3,21 +3,43 @@ from __future__ import annotations
 import re
 import unicodedata
 
-from .numbers import _canonical_number, _iter_number_matches, number_tokens
+from .numbers import _canonical_number, _iter_number_matches
 
 _GENERIC_STOPWORDS = {
     "and", "the", "that", "this", "with", "from", "into", "than", "then", "for", "are", "was",
     "were", "has", "have", "had", "not", "but", "or", "of", "to", "in", "on", "a", "an", "is",
     "oraz", "który", "która", "które", "tego", "tej", "tych", "jest", "był", "była", "było",
     "został", "została", "zostało", "przez", "dla", "jako", "jego", "jej", "wobec", "zgodnie",
-    "należy", "może", "powinien", "powinna", "brak", "danych", "informacji", "przy", "albo", "jednak",
+    "przy", "albo", "jednak",
 }
+
+_SUPERSCRIPT_SUBSCRIPT_RE = re.compile(
+    r"([\u00b2\u00b3\u00b9\u2070\u2074-\u2079\u2080-\u2089]+)"
+)
+_SEGMENT_TOKEN_RE = re.compile(
+    r"[\w-]+(?:[.,/:][\w-]+)*",
+    flags=re.UNICODE,
+)
 
 
 def normalize_text(value: str) -> str:
     value = unicodedata.normalize("NFKC", value or "")
     value = value.replace("\u00ad", "").replace("\u00a0", " ").replace("\u202f", " ").replace("\u2212", "-")
     return re.sub(r"\s+", " ", value.casefold()).strip()
+
+
+def _normalize_for_tokens(value: str) -> str:
+    text = value or ""
+    if _SUPERSCRIPT_SUBSCRIPT_RE.search(text):
+        chunks = _SUPERSCRIPT_SUBSCRIPT_RE.split(text)
+        text = "".join(
+            chunk if idx % 2 else unicodedata.normalize("NFKC", chunk)
+            for idx, chunk in enumerate(chunks)
+        )
+    else:
+        text = unicodedata.normalize("NFKC", text)
+    text = text.replace("\u00ad", "").replace("\u00a0", " ").replace("\u202f", " ").replace("\u2212", "-")
+    return re.sub(r"\s+", " ", text.casefold()).strip()
 
 
 def token_text(value: str) -> str:
@@ -28,21 +50,29 @@ def token_text(value: str) -> str:
     return re.sub(r"\s+", " ", "".join(chars)).strip()
 
 
+def _emit_word_token(raw_token: str, out: list[str]) -> None:
+    token = raw_token.strip("-_") if any(ch.isalpha() for ch in raw_token) else raw_token
+    if not token or token in _GENERIC_STOPWORDS or not any(ch.isalnum() for ch in token):
+        return
+    if token.isdigit() or len(token) >= 3:
+        out.append(token)
+
+
 def _text_segment_tokens(segment: str, out: list[str]) -> None:
     if not segment:
         return
-    chars = [ch if (ch.isalnum() or ch in "_-") else " " for ch in segment]
-    for token in "".join(chars).split():
-        if token in _GENERIC_STOPWORDS or not any(char.isalnum() for char in token):
+    for match in _SEGMENT_TOKEN_RE.finditer(segment):
+        piece = match.group(0)
+        if any(ch.isdigit() for ch in piece):
+            _emit_word_token(piece, out)
             continue
-        if token.isdecimal() or (token.startswith("-") and token[1:].isdecimal()):
-            out.extend(number_tokens(token))
-        elif token.isdigit() or len(token) >= 3:
-            out.append(token)
+        for sub in re.split(r"[.,/:]+", piece):
+            if sub:
+                _emit_word_token(sub, out)
 
 
 def content_tokens(value: str) -> list[str]:
-    normalized = normalize_text(value)
+    normalized = _normalize_for_tokens(value)
     if not normalized:
         return []
     out: list[str] = []

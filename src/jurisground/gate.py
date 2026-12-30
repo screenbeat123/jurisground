@@ -5,7 +5,7 @@ from .legal import _citation_fields, _citation_mismatches, parse_polish_citation
 from .models import Claim, ClaimResult, Finding, Policy, Source
 from .normalize import content_stems, normalize_text
 from .numbers import number_tokens
-from .quotes import _PageCache, _QuoteMatch, quote_matches
+from .quotes import _PageCache, _QuoteMatch, _significant_symbols, quote_matches
 
 
 def _source_map(sources: list[Source]) -> dict[str, Source]:
@@ -107,13 +107,19 @@ def _verify_claim_with_context(claim: Claim, context: _BatchContext, policy: Pol
         source = source_by_id.get(candidate.source_id or "")
         return policy.ocr_quote_threshold if (source and source.is_ocr) else policy.quote_threshold
 
+    quote_symbols = _significant_symbols(claim.quote)
     verified_matches = [
         candidate for candidate in matches
         if candidate.text is not None and candidate.score >= threshold_for(candidate)
     ]
+    symbol_matches = [
+        candidate for candidate in verified_matches
+        if _significant_symbols(candidate.text or "") == quote_symbols
+    ]
+    candidate_pool = symbol_matches or verified_matches
     if policy.require_numbers_in_source:
         numeric_matches = [
-            candidate for candidate in verified_matches
+            candidate for candidate in candidate_pool
             if number_tokens(candidate.text or "") == quote_numbers
         ]
     else:
@@ -121,8 +127,8 @@ def _verify_claim_with_context(claim: Claim, context: _BatchContext, policy: Pol
 
     if numeric_matches:
         match = numeric_matches[0]
-    elif verified_matches:
-        match = verified_matches[0]
+    elif candidate_pool:
+        match = candidate_pool[0]
     else:
         match = matches[0] if matches else _QuoteMatch()
 
@@ -140,6 +146,14 @@ def _verify_claim_with_context(claim: Claim, context: _BatchContext, policy: Pol
             "The quoted text could not be verified in the cited source material.",
             details={"score": reported_quote_score, "threshold": quote_threshold},
         ))
+    else:
+        evidence_symbols = _significant_symbols(match.text or "")
+        if quote_symbols != evidence_symbols:
+            findings.append(Finding(
+                "quote_symbol_mismatch",
+                "The quote's symbols differ from the matched source fragment.",
+                details={"quote_symbols": quote_symbols, "evidence_symbols": evidence_symbols},
+            ))
 
     claim_legal_citation = None
     evidence_legal_citation = None

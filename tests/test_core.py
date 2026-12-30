@@ -1,3 +1,5 @@
+import pytest
+
 from jurisground import Claim, Policy, Source, verify_claim
 from jurisground.numbers import number_tokens
 from jurisground.quotes import quote_similarity
@@ -118,3 +120,50 @@ def test_expansion_support_threshold_is_configurable():
     strict = verify_claim(claim, [source], Policy(min_expansion_support=1.0, min_claim_support=0.0))
     assert "claim_expands_quote" not in {x.code for x in permissive.findings}
     assert "claim_expands_quote" in {x.code for x in strict.findings}
+
+
+@pytest.mark.parametrize("source_text", ["niedopuszczalne", "NIEDOPUSZCZALNE"])
+def test_exact_and_normalized_quotes_require_word_boundaries(source_text):
+    result = verify_claim(
+        Claim("C1", "dopuszczalne", "dopuszczalne", ("S1",)),
+        [Source("S1", source_text)],
+    )
+    assert result.status == "fail"
+    assert "quote_not_found" in {finding.code for finding in result.findings}
+
+
+@pytest.mark.parametrize(
+    ("source_text", "quote_text", "policy"),
+    [
+        ("Kryterium: wynik < 10 punktów.", "Kryterium: wynik > 10 punktów.", Policy(quote_threshold=1.0)),
+        ("Stawka wynosi 5% kwoty.", "Stawka wynosi 5\u2030 kwoty.", Policy()),
+        (
+            "Kwota należna za usługę wynosi €100 według protokołu.",
+            "Kwota należna za usługę wynosi $100 według protokołu.",
+            Policy(),
+        ),
+    ],
+)
+def test_significant_symbols_cannot_be_altered_in_fuzzy_quotes(source_text, quote_text, policy):
+    result = verify_claim(
+        Claim("C1", quote_text, quote_text, ("S1",)),
+        [Source("S1", source_text)],
+        policy,
+    )
+    assert result.status == "fail"
+
+
+@pytest.mark.parametrize(
+    ("source_text", "quote_text"),
+    [
+        ("tak", "tak......."),
+        ("5", "5........."),
+    ],
+)
+def test_punctuation_padding_cannot_bypass_minimum_quote_length(source_text, quote_text):
+    result = verify_claim(
+        Claim("C1", quote_text, quote_text, ("S1",)),
+        [Source("S1", source_text)],
+    )
+    assert result.status == "fail"
+    assert "quote_not_found" in {finding.code for finding in result.findings}

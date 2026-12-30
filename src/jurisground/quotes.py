@@ -9,16 +9,38 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 
 from .models import Source
-from .normalize import content_stems, normalize_text, token_text
-from .numbers import _MINUS_SIGNS, _PLUS_SIGNS, _SIGN_CHARS, _number_spans, number_tokens
-
+from .normalize import content_stems, normalize_text
+from .numbers import (
+    _MINUS_SIGNS,
+    _PLUS_SIGNS,
+    _SIGN_CHARS,
+    _number_spans,
+    number_tokens,
+)
 
 _MAX_WINDOWS = 900
 _REFINEMENT_BUDGET = 160
 _MAX_ANCHOR_POSITIONS = 120
 _NUMERIC_WINDOW_BUDGET = _MAX_WINDOWS // 3
 _ASCII_NONSPACE_RE = re.compile(r"\S+")
-_TOKEN_RE = re.compile(r"[\w-]+", flags=re.UNICODE)
+_SIGNIFICANT_SYMBOLS_RE = re.compile(r"<=|>=|!=|[<>≤≥≠=%‰€$£¥±§]")
+_TOKEN_RE = re.compile(r"[\w-]+|<=|>=|!=|[<>≤≥≠=%‰€$£¥±§]", flags=re.UNICODE)
+_NUMERIC_SEPARATORS = frozenset({".", ",", "/", ":"})
+
+
+def _significant_symbols(value: str) -> list[str]:
+    return _SIGNIFICANT_SYMBOLS_RE.findall(normalize_text(value))
+
+
+def _has_word_boundaries(source: str, start: int, end: int) -> bool:
+    if start > 0 and source[start].isalnum() and source[start - 1].isalnum():
+        return False
+    if end < len(source):
+        if unicodedata.combining(source[end]):
+            return False
+        if source[end - 1].isalnum() and source[end].isalnum():
+            return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -54,17 +76,17 @@ class _NumericBoundaries:
             previous = source[start - 1]
             if previous.isalnum() or previous == "_" or previous in _SIGN_CHARS:
                 return False
-            if start > 1 and previous in {".", ","} and source[start - 2].isdecimal():
+            if start > 1 and previous in _NUMERIC_SEPARATORS and source[start - 2].isdecimal():
                 return False
         if 0 < end < len(source):
             if source[end - 1].isdecimal():
                 if source[end].isalnum() or source[end] == "_":
                     return False
-                if (source[end] in {".", ","} or source[end] in _MINUS_SIGNS) and source[end + 1:end + 2].isdecimal():
+                if (source[end] in _NUMERIC_SEPARATORS or source[end] in _MINUS_SIGNS) and source[end + 1:end + 2].isdecimal():
                     return False
             if (
                 end > 1
-                and (source[end - 1] in {".", ","} or source[end - 1] in _MINUS_SIGNS)
+                and (source[end - 1] in _NUMERIC_SEPARATORS or source[end - 1] in _MINUS_SIGNS)
                 and source[end - 2].isdecimal()
                 and source[end].isdecimal()
             ):
@@ -170,9 +192,14 @@ def _token_spans_from_normalized(
         start = source_spans[match.start()][0]
         end = source_spans[match.end() - 1][1]
         # Token normalization drops '+', but evidence must keep a numeric sign.
-        if numeric_boundaries and start > 0 and value[start - 1] in _PLUS_SIGNS:
-            if numeric_boundaries.cuts_number(start) and not numeric_boundaries.cuts_number(start - 1):
-                start -= 1
+        if (
+            numeric_boundaries
+            and start > 0
+            and value[start - 1] in _PLUS_SIGNS
+            and numeric_boundaries.cuts_number(start)
+            and not numeric_boundaries.cuts_number(start - 1)
+        ):
+            start -= 1
         spans.append((match.group(0), start, end))
     return spans
 
@@ -184,12 +211,12 @@ def _token_spans(value: str, numeric_boundaries: _NumericBoundaries | None = Non
 
 class _PageCache:
     __slots__ = (
-        "raw",
         "_normalized_spans",
-        "_numeric_boundaries",
-        "_token_data",
         "_numbers",
+        "_numeric_boundaries",
         "_stems",
+        "_token_data",
+        "raw",
     )
 
     def __init__(self, raw: str):
@@ -431,8 +458,14 @@ def _fuzzy_matches(
     quote: str, source: str, limit: int | None,
     numeric_boundaries: _NumericBoundaries | None = None,
     page_cache: _PageCache | None = None,
+    min_quote_chars: int = 10,
 ) -> list[_QuoteMatch]:
-    quote_tokens = token_text(quote).split()
+    quote_tokens = _TOKEN_RE.findall(normalize_text(quote))
+    if not quote_tokens:
+        return []
+    target = " ".join(quote_tokens)
+    if len(target) < max(1, min_quote_chars) or not any(ch.isalnum() for ch in target):
+        return []
     if page_cache is not None:
         source_spans, source_tokens, source_counts, source_token_positions, source_numeric_positions = (
             page_cache.token_data(numeric_boundaries is not None)
@@ -444,7 +477,7 @@ def _fuzzy_matches(
         source_token_positions = None
         source_numeric_positions = None
 
-    if not quote_tokens or not source_spans:
+    if not source_spans:
         return []
 
     n = len(quote_tokens)
@@ -503,7 +536,6 @@ def _fuzzy_matches(
     remaining = _MAX_WINDOWS - len(priority_candidates)
     selected_candidates = priority_candidates + _sample_evenly(coverage_candidates, remaining)
 
-    target = " ".join(quote_tokens)
     matcher = SequenceMatcher(None, "", target)
     score_cache: dict[str, float] = {}
     scored: list[tuple[float, int, int]] = []
@@ -571,7 +603,9 @@ def _match_texts(
     start = source.find(quote)
     while start >= 0:
         end = start + len(quote)
-        if numeric_boundaries is None or numeric_boundaries.accepts(start, end):
+        if _has_word_boundaries(source, start, end) and (
+            numeric_boundaries is None or numeric_boundaries.accepts(start, end)
+        ):
             return [_QuoteMatch(score=1.0, start=start, end=end, text=source[start:end], method="exact")]
         start = source.find(quote, start + 1)
 
@@ -584,13 +618,14 @@ def _match_texts(
         end = source_spans[pos + len(q) - 1][1]
         matched_text = source[start:end]
         if (
-            (numeric_boundaries is None or numeric_boundaries.accepts(start, end))
+            _has_word_boundaries(source, start, end)
+            and (numeric_boundaries is None or numeric_boundaries.accepts(start, end))
             and normalize_text(matched_text) == q
         ):
             return [_QuoteMatch(score=1.0, start=start, end=end, text=matched_text, method="normalized")]
         pos = normalized_source.find(q, pos + 1)
 
-    return _fuzzy_matches(quote, source, limit, numeric_boundaries, page_cache)
+    return _fuzzy_matches(quote, source, limit, numeric_boundaries, page_cache, min_quote_chars)
 
 
 def _match_text(quote: str, source: str) -> _QuoteMatch:

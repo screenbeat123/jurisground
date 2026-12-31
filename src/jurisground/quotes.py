@@ -269,7 +269,7 @@ class _PageCache:
             positions.setdefault(token, []).append(index)
             first = token[0]
             if first.isdecimal() or first == "-":
-                numeric_value = _canonical_integer_token(token)
+                numeric_value = _canonical_numeric_token(token)
                 if numeric_value is not None:
                     numeric_positions.setdefault(numeric_value, []).append(index)
         cached = (spans, tokens, counts, positions, numeric_positions)
@@ -306,12 +306,39 @@ def _sample_evenly(values: list[int] | list[tuple[int, int]], limit: int):
     return sampled
 
 
-def _canonical_integer_token(token: str) -> str | None:
+def _canonical_numeric_token(token: str) -> str | None:
     values = number_tokens(token)
-    if len(values) != 1:
-        return None
-    value = values[0]
-    return value if re.fullmatch(r"-?\d+", value) else None
+    return values[0] if len(values) == 1 else None
+
+
+def _fuzzy_anchor_positions(quote_tokens: list[str], source_tokens: list[str]) -> list[int]:
+    long_tokens = [token for token in quote_tokens if len(token) >= 4]
+    if not long_tokens:
+        return []
+    targets = [
+        (len(token), {token[i:i + 3] for i in range(len(token) - 2)})
+        for token in long_tokens[:4]
+    ]
+    positions: list[int] = []
+    for index, token in enumerate(source_tokens):
+        token_len = len(token)
+        if token_len < 4:
+            continue
+        for target_len, target_grams in targets:
+            if abs(token_len - target_len) > max(2, target_len // 4):
+                continue
+            needed = max(2, len(target_grams) // 2)
+            hits = 0
+            for i in range(token_len - 2):
+                if token[i:i + 3] in target_grams:
+                    hits += 1
+                    if hits >= needed:
+                        positions.append(index)
+                        break
+            else:
+                continue
+            break
+    return positions
 
 
 def _numeric_candidate_windows(
@@ -322,7 +349,7 @@ def _numeric_candidate_windows(
 ) -> list[tuple[int, int]]:
     quote_positions: dict[str, list[int]] = {}
     for index, token in enumerate(quote_tokens):
-        value = _canonical_integer_token(token)
+        value = _canonical_numeric_token(token)
         if value is not None:
             quote_positions.setdefault(value, []).append(index)
 
@@ -337,7 +364,7 @@ def _numeric_candidate_windows(
     else:
         source_positions = {value: [] for value in quote_positions}
         for index, token in enumerate(source_tokens):
-            value = _canonical_integer_token(token)
+            value = _canonical_numeric_token(token)
             if value in source_positions:
                 source_positions[value].append(index)
 
@@ -400,7 +427,7 @@ def _refine_fuzzy_match(
     radius = max(2, quote_token_count // 5)
     adjustments = _boundary_adjustments(radius)
     if matcher is None:
-        matcher = SequenceMatcher(None, "", target)
+        matcher = SequenceMatcher(None, "", target, autojunk=False)
 
     def score_candidate(candidate: str) -> float:
         if score_cache is not None and candidate in score_cache:
@@ -494,6 +521,8 @@ def _fuzzy_matches(
         all_positions = sorted(pos for anchor in anchors for pos in source_token_positions[anchor])
     else:
         all_positions = [i for i, token in enumerate(source_tokens) if token in anchors]
+    if not all_positions and len(source_tokens) > _MAX_WINDOWS:
+        all_positions = _fuzzy_anchor_positions(quote_tokens, source_tokens)
     positions = _sample_evenly(all_positions, _MAX_ANCHOR_POSITIONS)
 
     priority_candidates = _numeric_candidate_windows(
@@ -536,7 +565,7 @@ def _fuzzy_matches(
     remaining = _MAX_WINDOWS - len(priority_candidates)
     selected_candidates = priority_candidates + _sample_evenly(coverage_candidates, remaining)
 
-    matcher = SequenceMatcher(None, "", target)
+    matcher = SequenceMatcher(None, "", target, autojunk=False)
     score_cache: dict[str, float] = {}
     scored: list[tuple[float, int, int]] = []
     for first, last in selected_candidates:
@@ -569,11 +598,24 @@ def _fuzzy_matches(
 
     remaining_budget = _REFINEMENT_BUDGET
     refined: list[_QuoteMatch] = []
-    refine_count = min(len(seeds), 8)
+    refine_indices: list[int] = list(range(min(len(seeds), 8)))
+    if len(seeds) > 8:
+        quote_nums = set(number_tokens(quote))
+        if quote_nums:
+            extra = [
+                idx
+                for idx in range(8, len(seeds))
+                if quote_nums.issubset(
+                    number_tokens(source[source_spans[seeds[idx][1]][1]:source_spans[seeds[idx][2] - 1][2]])
+                )
+            ]
+            refine_indices.extend(extra[:4])
+    refine_set = set(refine_indices)
+    refine_left = len(refine_set)
     for index, (score, first, last) in enumerate(seeds):
-        if index < refine_count:
-            seed_count_left = refine_count - index
-            budget = remaining_budget // seed_count_left if seed_count_left else 0
+        if index in refine_set:
+            budget = remaining_budget // refine_left if refine_left else 0
+            refine_left -= 1
             match, used = _refine_fuzzy_match(
                 source, source_spans, source_tokens, target, first, last, score, n, min_window, budget,
                 numeric_boundaries, matcher, score_cache,
@@ -600,18 +642,24 @@ def _match_texts(
         page_cache = _PageCache(source)
 
     numeric_boundaries = page_cache.numeric_boundaries() if require_numeric_boundaries else None
+    exact_matches: list[_QuoteMatch] = []
     start = source.find(quote)
     while start >= 0:
         end = start + len(quote)
         if _has_word_boundaries(source, start, end) and (
             numeric_boundaries is None or numeric_boundaries.accepts(start, end)
         ):
-            return [_QuoteMatch(score=1.0, start=start, end=end, text=source[start:end], method="exact")]
+            exact_matches.append(_QuoteMatch(score=1.0, start=start, end=end, text=source[start:end], method="exact"))
+            if limit is not None and len(exact_matches) >= limit:
+                return exact_matches
         start = source.find(quote, start + 1)
+    if exact_matches:
+        return exact_matches
 
     normalized_source, source_spans = page_cache.normalized_and_spans()
     if not normalized_source:
         return []
+    normalized_matches: list[_QuoteMatch] = []
     pos = normalized_source.find(q)
     while pos >= 0:
         start = source_spans[pos][0]
@@ -622,8 +670,14 @@ def _match_texts(
             and (numeric_boundaries is None or numeric_boundaries.accepts(start, end))
             and normalize_text(matched_text) == q
         ):
-            return [_QuoteMatch(score=1.0, start=start, end=end, text=matched_text, method="normalized")]
+            normalized_matches.append(
+                _QuoteMatch(score=1.0, start=start, end=end, text=matched_text, method="normalized")
+            )
+            if limit is not None and len(normalized_matches) >= limit:
+                return normalized_matches
         pos = normalized_source.find(q, pos + 1)
+    if normalized_matches:
+        return normalized_matches
 
     return _fuzzy_matches(quote, source, limit, numeric_boundaries, page_cache, min_quote_chars)
 

@@ -7,7 +7,6 @@ import pytest
 from jurisground import Claim, ClaimResult, Policy, Source, verify_batch, verify_claim
 from jurisground.models import Finding
 
-
 REPAIR = "The contractor completed the roof repair on 12 May 2026 for EUR 1900."
 ALTERED = REPAIR.replace("1900", "9900")
 OTHER = "A separate unrelated invoice was EUR 9900."
@@ -165,6 +164,7 @@ def test_cli_blocks_amount_borrowed_from_another_invoice(tmp_path):
     }), encoding="utf-8")
     process = subprocess.run(
         [sys.executable, "-m", "jurisground.cli", str(path)],
+        check=False,
         capture_output=True, text=True, timeout=10,
     )
     assert process.returncode == 2, process.stderr
@@ -280,7 +280,7 @@ def test_valid_numeric_ocr_match_on_same_page_is_not_masked(separator):
 def test_valid_numeric_ocr_match_survives_multiple_wrong_same_page_candidates():
     wrong_amount = REPAIR.replace("1900", "9900")
     correct_ocr = REPAIR.replace("completed", "cornpleted")
-    source = Source("S1", " ".join([wrong_amount, wrong_amount, correct_ocr, wrong_amount]), is_ocr=True)
+    source = Source("S1", f"{wrong_amount} {wrong_amount} {correct_ocr} {wrong_amount}", is_ocr=True)
     result = verify_claim(Claim("C1", REPAIR, REPAIR, ("S1",)), [source])
     assert result.status == "pass"
     assert result.evidence_numbers == ["12", "2026", "1900"]
@@ -291,20 +291,21 @@ def test_fuzzy_refinement_has_a_fixed_similarity_budget(monkeypatch):
     import jurisground.quotes as quotes_module
 
     original = quotes_module.SequenceMatcher
-    calls = 0
+    ratio_calls = 0
 
-    def counting_matcher(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        return original(*args, **kwargs)
+    class CountingMatcher(original):
+        def ratio(self):
+            nonlocal ratio_calls
+            ratio_calls += 1
+            return super().ratio()
 
-    monkeypatch.setattr(quotes_module, "SequenceMatcher", counting_matcher)
+    monkeypatch.setattr(quotes_module, "SequenceMatcher", CountingMatcher)
     sentence = "The contractor completed the roof repair and recorded the invoice amount."
     quote = " ".join([sentence] * 25)
     source = quote.replace("completed", "cornpleted").replace("recorded", "rec0rded")
     result = verify_claim(Claim("C1", quote, quote, ("S1",)), [Source("S1", source, is_ocr=True)])
-    assert result.status == "fail"
-    assert calls <= 1100
+    assert result.status == "pass"
+    assert 0 < ratio_calls <= 1100
 
 
 def test_valid_numeric_ocr_match_is_not_lost_after_many_wrong_same_page_candidates():
@@ -350,3 +351,67 @@ def test_late_numeric_ocr_candidate_is_not_starved_by_window_budget(fragment_cou
     assert result.status == "pass"
     assert result.evidence_numbers == ["1900"]
     assert "cornpleted" in result.matched_text
+
+
+def test_long_ocr_quote_with_single_typo_does_not_drop_from_autojunk():
+    source = (
+        "The court has considered all the evidence and the statement of the claimant. "
+        "The court finds that the contractor has completed the repairs and that the cost "
+        "of the repairs is consistent with the estimate provided to the claimant."
+    )
+    typo_quote = source.replace("repairs", "relairs", 1)
+    result = verify_claim(
+        Claim("C1", source, typo_quote, ("S1",)),
+        [Source("S1", source, is_ocr=True)],
+    )
+    assert result.status == "pass"
+    assert result.match_method == "fuzzy"
+    assert result.quote_score >= 0.99
+
+
+def test_iso_date_ocr_candidate_is_not_starved_among_many_wrong_dates():
+    quote = "The contractor signed the residential roofing warranty agreement on 2026-05-12."
+    wrong = quote.replace("2026-05-12", "2026-09-19")
+    right = quote.replace("warranty", "warranly")
+    parts = [wrong] * 200
+    parts[100] = right
+    result = verify_claim(
+        Claim("C1", quote, quote, ("S1",)),
+        [Source("S1", " ".join(parts), is_ocr=True)],
+    )
+    assert result.status == "pass"
+    assert result.evidence_numbers == ["2026-05-12"]
+
+
+def test_numeric_match_beyond_eighth_seed_still_gets_boundary_refinement():
+    quote = "The contractor completed the roof repair on the residential apartment building for the agreed sum of EUR 1900."
+    wrong = quote.replace("1900", "9900")
+    right = "9999 " + quote.replace("completed", "cornpleted").replace("apartment", "large old apartment") + " 8888"
+    source = " ".join([wrong] * 12 + [right])
+    result = verify_claim(
+        Claim("C1", quote, quote, ("S1",)),
+        [Source("S1", source, is_ocr=True)],
+        Policy(ocr_quote_threshold=0.90),
+    )
+    assert result.status == "pass"
+    assert result.evidence_numbers == ["1900"]
+
+
+def test_two_word_ocr_quote_with_typos_is_found_on_large_page():
+    words = [f"w{i}" for i in range(6000)]
+    words[107:109] = ["odpowiedzialnosc", "odszkodowawcza"]
+    result = verify_claim(
+        Claim("C1", "odpowiedzialnosc odszkodowawcza", "odpowiedzialn0sc odszkodowavcza", ("S1",)),
+        [Source("S1", " ".join(words), is_ocr=True)],
+        Policy(ocr_quote_threshold=0.90),
+    )
+    assert result.status == "pass"
+    assert result.match_method == "fuzzy"
+
+
+def test_normalized_match_does_not_mask_later_matching_occurrence_on_same_page():
+    source = "The invoice total was 10\u00ad00 EUR. Later: The invoice total was 1000 EUR."
+    quote = "THE INVOICE TOTAL WAS 1000 EUR."
+    result = verify_claim(Claim("C1", quote, quote, ("S1",)), [Source("S1", source)])
+    assert result.status == "pass"
+    assert result.evidence_numbers == ["1000"]
